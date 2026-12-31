@@ -448,11 +448,11 @@ function NextPromptBanner() {
 	return <Suggestions key={scope.threadId} threadId={scope.threadId} composer={composer} />;
 }
 
-type PickerSelection = { selection: ExperimentalProviderModelPickerValue; configured: boolean };
+type PickerSelection = { selection: ExperimentalProviderModelPickerValue; configured: boolean; hostId: string | null };
 
 function describeExecution(providerId: string): string {
-	if (providerId === "claude-code") return "Runs claude -p with no tools, MCP servers or settings. Low reasoning turns thinking off, the fastest choice.";
-	if (providerId === "codex") return "Runs codex exec in an empty directory, ignoring your Codex config.";
+	if (providerId === "claude-code") return "Runs claude -p with no tools, MCP servers or settings. Low reasoning turns thinking off, the fastest choice. Without claude on the bb server, a slower hidden worker thread runs it instead.";
+	if (providerId === "codex") return "Runs codex exec in an empty directory, ignoring your Codex config. Without codex on the bb server, a slower hidden worker thread runs it instead.";
 	return "Runs as a hidden bb worker thread with this provider's full agent setup, so each suggestion is slower and larger.";
 }
 
@@ -471,7 +471,7 @@ function ModelSettings() {
 
 	const onChange = useCallback(
 		(next: ExperimentalProviderModelPickerValue) => {
-			setCurrent({ selection: next, configured: true });
+			setCurrent((previous) => ({ selection: next, configured: true, hostId: previous?.hostId ?? null }));
 			setSaving(true);
 			setError(null);
 			rpc.call("model_set", {
@@ -493,10 +493,10 @@ function ModelSettings() {
 	if (!current) {
 		return error ? <p role="alert" className="text-sm text-destructive">{error}</p> : <p className="text-xs text-muted-foreground">Loading…</p>;
 	}
-	const { selection, configured } = current;
+	const { selection, configured, hostId } = current;
 	return (
 		<div className="space-y-2 text-sm">
-			<ProviderModelPicker value={selection} onChange={onChange} align="start" className="w-full" disabled={saving} />
+			<ProviderModelPicker value={selection} onChange={onChange} {...(hostId ? { routing: { kind: "host" as const, hostId } } : {})} align="start" className="w-full" disabled={saving} />
 			<p className="text-xs text-muted-foreground">
 				{configured ? "Saved choice" : "Default (no saved choice)"} · {selection.providerId}/{selection.model} · {selection.reasoningLevel} reasoning.{" "}
 				{describeExecution(selection.providerId)}

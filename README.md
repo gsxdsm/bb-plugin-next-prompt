@@ -96,7 +96,11 @@ The picked provider decides how a request runs:
 
 The Claude Code and Codex paths use the CLI's own login, so they bill to the
 Claude or ChatGPT subscription and need no API key. The CLI must be logged in on
-the machine that runs the bb server.
+the machine that runs the bb server. When the server has no `claude` or `codex`
+at all, for example because every agent runs on another machine, the request runs
+as a hidden worker thread in the source thread's environment instead, as for any
+other provider. A `claudePath` or `codexPath` you set is never replaced this way:
+if it does not exist, the request fails and says so.
 
 To send every request to an HTTP API instead, set `apiFormat` to `anthropic`
 (`POST <base>/v1/messages`) or `openai` (`POST <base>/chat/completions`), with

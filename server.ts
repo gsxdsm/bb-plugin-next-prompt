@@ -10,6 +10,7 @@ import {
 	completeWithApi,
 	completeWithClaude,
 	completeWithCodex,
+	isMissingExecutable,
 	type ApiFormat,
 	type CompletionRequest,
 	type ModelSelection,
@@ -44,7 +45,12 @@ const modelSelectionSchema = z.object({
 export const rpcContract = defineRpcContract({
 	model_get: {
 		input: z.object({}),
-		output: z.object({ selection: modelSelectionSchema, configured: z.boolean() }),
+		output: z.object({
+			selection: modelSelectionSchema,
+			configured: z.boolean(),
+			/** The machine to read models from; null uses bb's primary machine. */
+			hostId: z.string().nullable(),
+		}),
 	},
 	model_set: {
 		input: modelSelectionSchema,
@@ -183,13 +189,44 @@ export default async function plugin(bb: BbPluginApi) {
 	const storedSelection = modelSelectionSchema.safeParse(await bb.storage.kv.get(MODEL_SELECTION_KEY));
 	let selection: ModelSelection | null = storedSelection.success ? storedSelection.data : null;
 
-	/** One line naming what answers the next request, for status output. */
+	/** Default CLIs the last request did not find on the bb server, so a worker thread answered instead. */
+	const missingClis = new Set<string>();
+
+	/** One line naming the chosen model route. It is part of the fingerprint, so it must not depend on what a request found. */
 	const describeRoute = (): string => {
 		const format = values.apiFormat as ApiFormat;
 		if (format !== "off") return `${format} API ${values.apiModel || "(no model)"} at ${values.apiBaseUrl || "default URL"}`;
 		const active = selection ?? DEFAULT_SELECTION;
 		const via = active.providerId === "claude-code" ? "claude -p" : active.providerId === "codex" ? "codex exec" : "hidden worker thread";
 		return `${active.providerId}/${active.model} @ ${active.reasoningLevel} via ${via}${selection ? "" : " (default)"}`;
+	};
+
+	/** describeRoute, and what stands in for a CLI the bb server does not have. */
+	const describeStatus = (): string => {
+		const cli = { "claude-code": "claude", codex: "codex" }[(selection ?? DEFAULT_SELECTION).providerId];
+		return values.apiFormat === "off" && cli && missingClis.has(cli)
+			? `${describeRoute()}; ${cli} is not on the bb server, so a hidden worker thread answers`
+			: describeRoute();
+	};
+
+	type ExecutionOptions = Awaited<ReturnType<BbPluginApi["sdk"]["system"]["executionOptions"]>>;
+	/**
+	 * What bb's primary machine offers or, when it lists no models, the first
+	 * connected machine that does: a bb server can have no machine of its own.
+	 */
+	const readExecutionOptions = async (signal?: AbortSignal): Promise<{ options: ExecutionOptions; hostId: string | null }> => {
+		const options = await bb.sdk.system.executionOptions({ signal });
+		if (options.models?.length) return { options, hostId: null };
+		try {
+			for (const host of await bb.sdk.hosts.list({ signal })) {
+				if (host.status !== "connected") continue;
+				const routed = await bb.sdk.system.executionOptions({ hostId: host.id, signal }).catch(() => null);
+				if (routed?.models?.length) return { options: routed, hostId: host.id };
+			}
+		} catch {
+			// Without a list of machines, the primary one's answer stands.
+		}
+		return { options, hostId: null };
 	};
 
 	/** Hidden worker thread on any bb provider, archived and stopped after each attempt. */
@@ -199,7 +236,9 @@ export default async function plugin(bb: BbPluginApi) {
 		request: CompletionRequest,
 	): Promise<string> => {
 		const source = await bb.sdk.threads.get({ threadId: sourceThreadId, signal: request.signal });
-		const options = await bb.sdk.system.executionOptions({ signal: request.signal });
+		const options = source.environmentId
+			? await bb.sdk.system.executionOptions({ environmentId: source.environmentId, signal: request.signal })
+			: (await readExecutionOptions(request.signal)).options;
 		const supported: readonly string[] =
 			options.providers.find((provider) => provider.id === execution.providerId)?.capabilities.permissionModes ?? [];
 		const permissionMode = WORKER_PERMISSION_MODES.find((mode) => supported.includes(mode)) ?? "accept-edits";
@@ -232,6 +271,30 @@ export default async function plugin(bb: BbPluginApi) {
 		}
 	};
 
+	/**
+	 * Runs a CLI on the bb server. When the default executable is not there, as on
+	 * a server whose agents all run on other machines, a worker thread answers on
+	 * the source thread's machine. A path the user set is not second-guessed.
+	 */
+	const completeWithCli = async (
+		cli: "claude" | "codex",
+		path: string,
+		threadId: string,
+		execution: ModelSelection,
+		request: CompletionRequest,
+	): Promise<string> => {
+		const executable = path.trim() || cli;
+		try {
+			const reply = await (cli === "claude" ? completeWithClaude : completeWithCodex)(executable, execution, request);
+			missingClis.delete(cli);
+			return reply;
+		} catch (error) {
+			if (executable !== cli || !isMissingExecutable(error)) throw error;
+			missingClis.add(cli);
+			return completeWithWorker(threadId, execution, request);
+		}
+	};
+
 	const complete = (threadId: string, request: CompletionRequest): Promise<string> => {
 		const format = values.apiFormat as ApiFormat;
 		if (format !== "off") {
@@ -241,8 +304,8 @@ export default async function plugin(bb: BbPluginApi) {
 			);
 		}
 		const active = selection ?? DEFAULT_SELECTION;
-		if (active.providerId === "claude-code") return completeWithClaude(values.claudePath.trim() || "claude", active, request);
-		if (active.providerId === "codex") return completeWithCodex(values.codexPath.trim() || "codex", active, request);
+		if (active.providerId === "claude-code") return completeWithCli("claude", values.claudePath, threadId, active, request);
+		if (active.providerId === "codex") return completeWithCli("codex", values.codexPath, threadId, active, request);
 		return completeWithWorker(threadId, active, request);
 	};
 
@@ -476,7 +539,12 @@ export default async function plugin(bb: BbPluginApi) {
 	});
 
 	bb.rpc.register(rpcContract, {
-		model_get: () => ({ selection: selection ?? DEFAULT_SELECTION, configured: selection !== null }),
+		model_get: async () => ({
+			selection: selection ?? DEFAULT_SELECTION,
+			configured: selection !== null,
+			// The choice still shows when no machine can answer right now.
+			hostId: await readExecutionOptions().then(({ hostId }) => hostId, () => null),
+		}),
 		model_set: async (next) => {
 			await bb.storage.kv.set(MODEL_SELECTION_KEY, next);
 			selection = next;
@@ -574,7 +642,7 @@ export default async function plugin(bb: BbPluginApi) {
 					const status = {
 						enabled: values.enabled,
 						display: values.display,
-						model: describeRoute(),
+						model: describeStatus(),
 						inFlight: [...inFlight.keys()],
 						recent: outcomes.slice(-10),
 					};

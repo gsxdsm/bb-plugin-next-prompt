@@ -91,6 +91,12 @@ function run(
 	});
 }
 
+/** Whether `error` says the executable itself could not be found, as opposed to one that ran and failed. */
+export function isMissingExecutable(error: unknown): boolean {
+	const { code, syscall } = (error ?? {}) as { code?: unknown; syscall?: unknown };
+	return code === "ENOENT" && typeof syscall === "string" && syscall.startsWith("spawn");
+}
+
 /**
  * One-shot `claude -p` with no tools, MCP servers, settings, skills or session
  * file. At low reasoning thinking is off: with it Haiku spent 700-1800 output
