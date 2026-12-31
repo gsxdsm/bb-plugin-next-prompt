@@ -92,7 +92,7 @@ The picked provider decides how a request runs:
 | -- | -- |
 | Claude Code | `claude -p` on the bb server with the picked model, and no tools, MCP servers, setting sources, skills or session file. At low reasoning thinking is off; a higher level passes `--effort` and lets the model think. |
 | Codex | `codex exec` with the picked model and reasoning effort, in an empty temporary directory, ignoring user config and rules, in a read-only sandbox. |
-| Any other (pi, ACP agents) | A hidden bb worker thread in the source thread's project and environment, with the least permissive permission mode the provider supports. It is archived and stopped after each attempt. It carries the provider's full agent setup, so it is slower and larger. |
+| Any other (pi, ACP agents) | A hidden bb worker thread in the source thread's project and environment, with the least permissive permission mode the provider supports. It is archived and stopped after each attempt. Finished workers are deleted automatically once they are five minutes old, except one whose environment no other live thread uses; `bb next-prompt cleanup` does it now. It carries the provider's full agent setup, so it is slower and larger. |
 
 The Claude Code and Codex paths use the CLI's own login, so they bill to the
 Claude or ChatGPT subscription and need no API key. The CLI must be logged in on

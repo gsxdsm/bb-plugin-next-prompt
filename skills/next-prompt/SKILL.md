@@ -43,7 +43,7 @@ outcome for the thread:
   `bb next-prompt model`.
 - `failed: …`: the error from the CLI, API or worker thread, such as a CLI that
   is not logged in on the bb server, a missing `apiBaseUrl`, or a worker that
-  failed to start (`bb thread show <worker-id>` explains it).
+  failed to start (`bb thread show <worker-id>` explains it, until cleanup deletes the worker).
 - `skipped: queued messages`: the thread had queued messages when it went idle.
 - `skipped: pending interaction`: bb is waiting for an answer or approval. This
   also blocks `suggest`. Automatic suggestions resume after the next turn.
@@ -59,3 +59,9 @@ as a hidden worker thread, which is slower. With no saved choice it is
 `claude-code/claude-sonnet-5-5` at low reasoning. `bb plugin config next-prompt`
 lists the other settings, including an HTTP API override (`apiFormat`). The
 model receives the thread's recent user and assistant text, never tool output.
+
+## Worker threads
+
+Hidden "Next prompt worker" threads are deleted automatically once they are
+finished and five minutes old. `bb next-prompt cleanup --dry-run` lists what a
+cleanup would delete; run it without `--dry-run` only when the user asks.

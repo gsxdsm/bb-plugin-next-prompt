@@ -15,6 +15,7 @@ import {
 	type CompletionRequest,
 	type ModelSelection,
 } from "./backends.ts";
+import { WORKER_TITLE, createWorkerCleanup } from "./cleanup.ts";
 import { SUGGESTION_CHANGED } from "./shared.ts";
 import { conversationMessages, parsePrefixes } from "./suggest.ts";
 import {
@@ -229,7 +230,9 @@ export default async function plugin(bb: BbPluginApi) {
 		return { options, hostId: null };
 	};
 
-	/** Hidden worker thread on any bb provider, archived and stopped after each attempt. */
+	const cleanup = createWorkerCleanup(bb);
+
+	/** Hidden worker thread on any bb provider, archived and stopped after each attempt and deleted later. */
 	const completeWithWorker = async (
 		sourceThreadId: string,
 		execution: ModelSelection,
@@ -252,10 +255,11 @@ export default async function plugin(bb: BbPluginApi) {
 			reasoningLevel: execution.reasoningLevel as SpawnArgs["reasoningLevel"],
 			...(execution.serviceTier ? { serviceTier: execution.serviceTier as SpawnArgs["serviceTier"] } : {}),
 			permissionMode,
-			title: "Next prompt worker",
+			title: WORKER_TITLE,
 			visibility: "hidden",
 			prompt: `${request.system}\n\nDo not use tools. Reply with the JSON only, with no text around it.\n\n---\n\n${request.prompt}`,
 		});
+		cleanup.started(worker.id);
 		try {
 			// Rejects as soon as the worker enters error, so a failed start does not run out the timeout.
 			await bb.sdk.threads.wait({
@@ -268,6 +272,7 @@ export default async function plugin(bb: BbPluginApi) {
 		} finally {
 			await bb.sdk.threads.archive({ threadId: worker.id }).catch(() => {});
 			await bb.sdk.threads.stop({ threadId: worker.id }).catch(() => {});
+			cleanup.released(worker.id);
 		}
 	};
 
@@ -570,6 +575,7 @@ export default async function plugin(bb: BbPluginApi) {
 		"  bb next-prompt suggest [thread-id] [--json]   Generate suggestions now",
 		"  bb next-prompt context [thread-id]            Print the transcript a request would send",
 		"  bb next-prompt status [--json]                Show the model route and recent outcomes",
+		"  bb next-prompt cleanup [--dry-run] [--json]   Delete finished worker threads now",
 		"  bb next-prompt model [<provider>/<model>[@<reasoning>] | reset]",
 		"                                                Show, set, or clear the suggestion model",
 	].join("\n");
@@ -580,6 +586,11 @@ export default async function plugin(bb: BbPluginApi) {
 			{ name: "show", summary: "Print a thread's current suggestions", usage: "bb next-prompt show [thread-id] [--json]" },
 			{ name: "suggest", summary: "Generate suggestions for an idle thread now", usage: "bb next-prompt suggest [thread-id] [--json]" },
 			{ name: "context", summary: "Print the transcript a suggestion request would send", usage: "bb next-prompt context [thread-id]" },
+			{
+				name: "cleanup",
+				summary: "Delete finished worker threads now (they are also deleted automatically)",
+				usage: "bb next-prompt cleanup [--dry-run] [--json]",
+			},
 			{ name: "status", summary: "Show the model route and recent outcomes", usage: "bb next-prompt status [--json]" },
 			{
 				name: "model",
@@ -638,6 +649,17 @@ export default async function plugin(bb: BbPluginApi) {
 					}
 					return { exitCode: 0, stdout: describeRoute() };
 				}
+				case "cleanup": {
+					const dryRun = args.includes("--dry-run");
+					if (args.some((arg) => arg !== "--dry-run")) return { exitCode: 1, stderr: usage };
+					const report = await cleanup.sweep({ dryRun });
+					if (json) return { exitCode: 0, stdout: JSON.stringify({ dryRun, ...report }) };
+					const lines = [
+						`${dryRun ? "Would delete" : "Deleted"} ${report.deleted.length} worker thread(s).`,
+						...report.skipped.map(({ id, reason }) => `  skipped ${id}: ${reason}`),
+					];
+					return { exitCode: 0, stdout: lines.join("\n") };
+				}
 				case "status": {
 					const status = {
 						enabled: values.enabled,
@@ -676,6 +698,7 @@ export default async function plugin(bb: BbPluginApi) {
 
 	bb.onDispose(() => {
 		disposed = true;
+		cleanup.dispose();
 		for (const controller of inFlight.values()) controller.abort();
 		inFlight.clear();
 		suggestions.clear();
